@@ -1,5 +1,3 @@
-
-Plaintext
 streamlit
 yfinance
 pandas
@@ -8,4 +6,3 @@ matplotlib
 seaborn
 plotly
 scipy
-```[cite: 7]
