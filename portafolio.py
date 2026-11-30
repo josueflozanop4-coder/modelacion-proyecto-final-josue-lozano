@@ -778,6 +778,94 @@ def renderizar_portafolio(clave_mercado: str):
     st.plotly_chart(fig, use_container_width=True)
 
 
+
+
+@st.cache_data(show_spinner=False)
+def ejecutar_simulacion_bootstrap_global(
+    fecha_fin_str: str,
+    pesos_globales_periodos: dict,
+    capital_total: float,
+    num_simulaciones_bs: int = 10000,
+    dias_proyeccion: int = 252,
+    stop_loss_limite: float = -0.10,
+    seed: int = 42,
+):
+    activos_mx = ["AMXB.MX", "BIMBOA.MX", "CEMEXCPO.MX", "KIMBERA.MX", "WALMEX.MX"]
+    activos_us = ["AAPL", "AMZN", "MSFT", "NVDA", "TSLA"]
+    todos_activos = activos_mx + activos_us
+
+    f_fin = pd.to_datetime(fecha_fin_str)
+    periodos_global = {
+        "1 Año": f_fin - pd.DateOffset(years=1),
+        "2 Años": f_fin - pd.DateOffset(years=2),
+        "3 Años": f_fin - pd.DateOffset(years=3),
+    }
+
+    dfs_resultados_periodos = {}
+    np.random.seed(seed)
+
+    for periodo_nombre in ["1 Año", "2 Años", "3 Años"]:
+        pesos_rv = pesos_globales_periodos[periodo_nombre]
+        fecha_inicio_sim = periodos_global[periodo_nombre].strftime("%Y-%m-%d")
+        datos_sim = descargar_precios(tuple(todos_activos), fecha_inicio_sim, f_fin.strftime("%Y-%m-%d"))
+        if datos_sim.empty or len(datos_sim) < 2:
+            dfs_resultados_periodos[periodo_nombre] = pd.DataFrame()
+            continue
+
+        rend_diarios = datos_sim.pct_change().dropna()
+        resultados_bootstrap = []
+
+        for i, activo in enumerate(todos_activos):
+            rend_activo = rend_diarios[activo].values
+
+            # Simulación Bootstrap (remuestreo con reemplazo)
+            indices = np.random.choice(len(rend_activo), size=(dias_proyeccion, num_simulaciones_bs), replace=True)
+            rend_simulados = rend_activo[indices]
+
+            # Calcular rendimientos acumulados secuenciales para evaluar el Stop Loss diario
+            precios_acumulados = np.cumprod(1 + rend_simulados, axis=0) - 1
+
+            # Aplicar Stop Loss individual del 10%
+            rend_finales = []
+            for sim in range(num_simulaciones_bs):
+                trayectoria = precios_acumulados[:, sim]
+                primer_quiebre = np.where(trayectoria <= stop_loss_limite)[0]
+                if len(primer_quiebre) > 0:
+                    rend_finales.append(stop_loss_limite)
+                else:
+                    rend_finales.append(trayectoria[-1])
+
+            rend_finales = np.array(rend_finales)
+
+            # Métricas estadísticas
+            rend_medio = np.mean(rend_finales) * 100
+            volatilidad = np.std(rend_finales) * 100
+            var_5_pct = np.percentile(rend_finales, 5)
+
+            # Peso estratégico y asignación de capital
+            peso_activo = pesos_rv[i]
+            monto_asignado = peso_activo * capital_total
+
+            # Calcular VaR monetario y Cut-Off monetario al 5%
+            var_5_monetario = abs(var_5_pct * monto_asignado)
+            cutoff_5_monetario = abs(var_5_pct * monto_asignado)
+
+            resultados_bootstrap.append({
+                "Activo": activo,
+                "Ponderación RV Global (%)": np.round(peso_activo * 100, 2),
+                "Monto Asignado ($ MXN)": np.round(monto_asignado, 2),
+                "Rendimiento Esperado BS (%)": np.round(rend_medio, 2),
+                "Volatilidad BS (%)": np.round(volatilidad, 2),
+                "VaR (5%) ($ MXN)": np.round(var_5_monetario, 2),
+                "Cut-Off 5% ($ MXN)": np.round(cutoff_5_monetario, 2),
+                "Stop Loss": "10.0%",
+            })
+
+        dfs_resultados_periodos[periodo_nombre] = pd.DataFrame(resultados_bootstrap)
+
+    return dfs_resultados_periodos
+
+
 def renderizar_portafolio_general():
     st.header("Optimización del Portafolio General (Mínima Varianza Global - GMV)")
     st.markdown(
@@ -1015,6 +1103,34 @@ def renderizar_portafolio_general():
     with col_t2:
         st.markdown(f"**Sub-Portafolio Americano — Capital: ${cap_us_sim:,.2f} MXN**")
         st.dataframe(df_us_sim, use_container_width=True)
+
+    st.divider()
+
+    st.subheader("6. Simulación Bootstrap (10,000 Escenarios) con Stop Loss del 10%")
+    st.caption(
+        f"Proyección a **252 días de trading** con remuestreo con reemplazo (10,000 simulaciones), "
+        f"Stop Loss individual del **10.0%** y capital base de **${inversion_total:,.2f} MXN**."
+    )
+
+    with st.spinner("Corriendo Simulación Bootstrap (10,000 escenarios) para los 3 horizontes..."):
+        dfs_resultados_periodos = ejecutar_simulacion_bootstrap_global(
+            fecha_fin.strftime("%Y-%m-%d"),
+            pesos_globales_periodos,
+            float(inversion_total),
+            num_simulaciones_bs=10000,
+            dias_proyeccion=252,
+            stop_loss_limite=-0.10,
+            seed=42,
+        )
+
+    for periodo_nombre in ["1 Año", "2 Años", "3 Años"]:
+        df_periodo = dfs_resultados_periodos.get(periodo_nombre, pd.DataFrame())
+        st.markdown(f"**TABLA DE SIMULACIÓN BOOTSTRAP (10,000 ESCENARIOS) — HORIZONTE: {periodo_nombre.upper()}**")
+        if not df_periodo.empty:
+            st.dataframe(df_periodo, use_container_width=True)
+        else:
+            st.warning(f"No se pudieron generar resultados Bootstrap para el horizonte {periodo_nombre}.")
+
 
 
 # ==========================================
