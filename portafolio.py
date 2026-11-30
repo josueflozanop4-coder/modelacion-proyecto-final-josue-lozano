@@ -848,7 +848,7 @@ def renderizar_portafolio_general():
             wedgeprops={"edgecolor": "w", "linewidth": 1.2},
         )
         axs_g[idx].set_title(
-            f"Distribución Global - {periodo}
+            f"Distribución Global - {periodo}",
 ({ponderacion_acciones*100:.0f}% RV + {ponderacion_rf*100:.0f}% Renta Fija)",
             fontsize=13,
             fontweight="bold",
