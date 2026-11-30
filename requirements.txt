@@ -8,3 +8,4 @@ matplotlib
 seaborn
 yfinance
 scipy
+```[cite: 5, 6]
