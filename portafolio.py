@@ -243,4 +243,4 @@ def renderizar_portafolio(clave_mercado: str):
     fig_base100, ax_b = plt.subplots(figsize=(12, 5))
     for columna in datos.columns:
         serie_limpia = datos[columna].dropna()
-        if not serie_limpia.empty
+        if not serie_limpia.empty:
