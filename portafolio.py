@@ -579,4 +579,4 @@ def renderizar_portafolio(clave_mercado: str):
             textprops={"fontsize": 11, "weight": "bold"},
             wedgeprops={"edgecolor": "w", "linewidth": 1.5},
         )
-        axs[idx].set_title(f"Asignación MSR - {per}", fontsize=14, fontweight="bold", pad=10
+        axs[idx].set_title(f"Asignación MSR - {per}", fontsize=14, fontweight="bold", pad=10)
