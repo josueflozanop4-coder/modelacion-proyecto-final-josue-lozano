@@ -322,3 +322,261 @@ def ejecutar_optimizacion_global(
         rend_log = np.log(datos / datos.shift(1)).dropna()
         cov_anualizada = (rend_log.cov() * 252).reindex(index=list(todos_activos), columns=list(todos_activos))
         rend_anualizado = (rend_log.mean() * 252).reindex(list(todos_activos))
+
+        num_activos = len(todos_activos)
+        restricciones = ({"type": "eq", "fun": lambda x: np.sum(x) - 1.0},)
+        limites = tuple((0.0, 1.0) for _ in range(num_activos))
+        pesos_iniciales = np.array([1.0 / num_activos] * num_activos)
+
+        resultado = minimize(
+            _volatilidad_portafolio,
+            pesos_iniciales,
+            args=(cov_anualizada.values,),
+            method="SLSQP",
+            bounds=limites,
+            constraints=restricciones,
+        )
+
+        pesos_rv_optimos = np.round(resultado.x, 4)
+        pesos_rv_optimos /= pesos_rv_optimos.sum()
+
+        pesos_totales_portafolio = pesos_rv_optimos * ponderacion_acc
+        pesos_globales_periodos[periodo_nombre] = pesos_totales_portafolio
+
+        r_cetes = TASAS_RF_GLOBAL_PROMEDIO[periodo_nombre]["cetes"]
+        r_tbills = TASAS_RF_GLOBAL_PROMEDIO[periodo_nombre]["tbills"]
+
+        rend_acciones = float(np.dot(pesos_rv_optimos, rend_anualizado.values))
+        vol_acciones = _volatilidad_portafolio(pesos_rv_optimos, cov_anualizada.values)
+
+        rend_global_esperado = (
+            (ponderacion_acc * rend_acciones)
+            + (ponderacion_cetes * r_cetes)
+            + (ponderacion_tbills * r_tbills)
+        )
+        vol_global_esperada = ponderacion_acc * vol_acciones
+
+        tasa_libre_riesgo_ponderada = (
+            (ponderacion_cetes * r_cetes + ponderacion_tbills * r_tbills) / ponderacion_rf_tot
+            if ponderacion_rf_tot > 0
+            else 0.0
+        )
+
+        metricas_globales_periodos[periodo_nombre] = {
+            "Rendimiento Anual (%)": rend_global_esperado * 100.0,
+            "Volatilidad Anual (%)": vol_global_esperada * 100.0,
+            "Sharpe Ratio": (
+                (rend_global_esperado - tasa_libre_riesgo_ponderada) / vol_global_esperada
+                if vol_global_esperada > 0
+                else 0.0
+            ),
+        }
+
+    activos_completos = list(todos_activos) + ["CETES (28 días)", "T-BILLS (28 días)"]
+    df_pesos_global = pd.DataFrame({"Activo": activos_completos})
+
+    for periodo in ["1 Año", "2 Años", "3 Años"]:
+        pesos_rv = pesos_globales_periodos[periodo]
+        pesos_totales = np.append(pesos_rv, [ponderacion_cetes, ponderacion_tbills])
+        df_pesos_global[f"Peso {periodo} (%)"] = np.round(pesos_totales * 100.0, 2)
+        df_pesos_global[f"Monto {periodo} ($)"] = np.round(pesos_totales * capital_total, 2)
+
+    df_metricas_global = pd.DataFrame(metricas_globales_periodos).T
+    df_metricas_global.index.name = "Periodo"
+    df_metricas_global = np.round(df_metricas_global, 4)
+
+    return pesos_globales_periodos, metricas_globales_periodos, df_pesos_global, df_metricas_global, activos_completos
+
+
+# ==========================================
+# 4. RENDERIZADO DE CADA PORTAFOLIO
+# ==========================================
+def renderizar_portafolio(clave_mercado: str):
+    cfg = CONFIG_PORTAFOLIOS[clave_mercado]
+    empresas = cfg["empresas"]
+
+    st.header(cfg["encabezado"])
+    st.caption(f"Activos de renta variable: **{', '.join(empresas)}** | Activo libre de riesgo: **{cfg['activo_rf']}**")
+
+    st.subheader("1. Análisis Histórico y Matriz de Covarianza por Periodo")
+    periodo_hist = st.selectbox(
+        "Selecciona el periodo histórico:",
+        options=["1 Año", "2 Años", "3 Años"],
+        key=f"hist_periodo_{clave_mercado}",
+    )
+    f_inicio = periodos[periodo_hist]
+
+    with st.spinner(f"Descargando precios ({clave_mercado.upper()}) - {periodo_hist}..."):
+        datos = descargar_precios(tuple(empresas), f_inicio.strftime("%Y-%m-%d"), fecha_fin.strftime("%Y-%m-%d"))
+
+    if datos.empty:
+        st.warning("No se obtuvieron datos de precios para el rango o tickers seleccionados.")
+        return
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown(f"**Primeras filas de precios de cierre ({periodo_hist})**")
+        st.dataframe(datos.head(), use_container_width=True)
+    with c2:
+        st.markdown(f"**Resumen estadístico de precios ({periodo_hist})**")
+        st.dataframe(datos.describe(), use_container_width=True)
+
+    fig_base100, ax_b = plt.subplots(figsize=(12, 5))
+    for columna in datos.columns:
+        serie_limpia = datos[columna].dropna()
+        if not serie_limpia.empty:
+            serie_normalizada = (datos[columna] / serie_limpia.iloc[0]) * 100.0
+            ax_b.plot(datos.index, serie_normalizada, label=columna, linewidth=1.5)
+
+    ax_b.set_title(f"Rendimiento Relativo (Base 100) - {periodo_hist}", fontsize=14, fontweight="bold")
+    ax_b.set_xlabel("Fecha", fontsize=12)
+    ax_b.set_ylabel("Valor Normalizado (Base 100)", fontsize=12)
+    ax_b.legend(title="Empresas", bbox_to_anchor=(1.05, 1), loc="upper left")
+    ax_b.grid(True, linestyle="--", alpha=0.6)
+    plt.tight_layout()
+    st.pyplot(fig_base100)
+    plt.close(fig_base100)
+
+    rendimientos_log = np.log(datos / datos.shift(1)).dropna()
+    cov_anualizada = rendimientos_log.cov() * 252
+
+    st.markdown(f"**Matriz de Covarianza Anualizada ({periodo_hist})**")
+    col_cov_t, col_cov_g = st.columns([1, 1.2])
+    with col_cov_t:
+        st.dataframe(cov_anualizada.style.format("{:.6f}"), use_container_width=True)
+    with col_cov_g:
+        fig_hm, ax_hm = plt.subplots(figsize=(7, 5))
+        sns.heatmap(cov_anualizada, annot=True, cmap="YlGnBu", fmt=".4f", ax=ax_hm)
+        ax_hm.set_title(f"Matriz de Covarianza Anualizada ({periodo_hist})", fontsize=13, fontweight="bold")
+        plt.tight_layout()
+        st.pyplot(fig_hm)
+        plt.close(fig_hm)
+
+    st.divider()
+
+    st.subheader(
+        f"2. Macro-Simulación Sharpe Ratio ({ponderacion_acciones*100:.0f}% Acciones + "
+        f"{ponderacion_rf*100:.0f}% {cfg['etiqueta_rf']})"
+    )
+
+    with st.spinner(f"Ejecutando {int(num_bloques):,} bloques de {int(sims_por_bloque):,} simulaciones..."):
+        df_pesos_macro, df_metricas_macro, resumen_macro_periodos, col_rend_resumen = ejecutar_macro_simulacion(
+            clave_mercado,
+            fecha_fin.strftime("%Y-%m-%d"),
+            ponderacion_acciones,
+            ponderacion_rf,
+            int(num_bloques),
+            int(sims_por_bloque),
+            int(semilla_aleatoria),
+        )
+
+    if df_pesos_macro.empty or not resumen_macro_periodos:
+        st.info("No se pudieron completar las simulaciones por falta de datos históricos.")
+        return
+
+    st.markdown("**Distribución Final de Pesos Combinados**")
+    st.dataframe(df_pesos_macro, use_container_width=True)
+
+    st.markdown("**Resumen de Métricas del Máximo Global Absoluto**")
+    st.dataframe(df_metricas_macro, use_container_width=True)
+
+    fig_rend, ax_r = plt.subplots(figsize=(10, 6))
+    bar_r = sns.barplot(
+        x="Periodo Histórico",
+        y=col_rend_resumen,
+        data=df_metricas_macro,
+        palette="viridis",
+        hue="Periodo Histórico",
+        legend=False,
+        ax=ax_r,
+    )
+    ax_r.set_title(
+        f"Comparativa de Rendimientos Esperados ({ponderacion_acciones*100:.0f}/{ponderacion_rf*100:.0f}) por Periodo",
+        fontsize=14,
+        fontweight="bold",
+    )
+    ax_r.set_xlabel("Periodo Histórico", fontsize=12)
+    ax_r.set_ylabel("Rendimiento Esperado Anual (%)", fontsize=12)
+    max_y = float(df_metricas_macro[col_rend_resumen].max())
+    ax_r.set_ylim(0, max_y + 5 if max_y > 0 else 10)
+
+    for p in bar_r.patches:
+        height = p.get_height()
+        ax_r.annotate(
+            f"{height:.2f}%",
+            (p.get_x() + p.get_width() / 2.0, height),
+            ha="center",
+            va="bottom",
+            fontsize=11,
+            fontweight="bold",
+            xytext=(0, 5),
+            textcoords="offset points",
+        )
+    plt.tight_layout()
+    st.pyplot(fig_rend)
+    plt.close(fig_rend)
+
+    df_melted = pd.melt(
+        df_pesos_macro,
+        id_vars=["Empresa / Activo"],
+        value_vars=["Peso 1 Año (%)", "Peso 2 Años (%)", "Peso 3 Años (%)"],
+        var_name="Periodo",
+        value_name="Ponderación (%)",
+    )
+    df_melted["Periodo"] = df_melted["Periodo"].str.replace("Peso ", "", regex=False).str.replace(" (%)", "", regex=False)
+
+    fig_pesos, ax_p = plt.subplots(figsize=(12, 7))
+    bar_p = sns.barplot(
+        x="Empresa / Activo",
+        y="Ponderación (%)",
+        hue="Periodo",
+        data=df_melted,
+        palette="Set2",
+        ax=ax_p,
+    )
+    ax_p.set_title(
+        "Comparativa de Asignación de Activos (Pesos %) - Portafolios MSR por Periodo",
+        fontsize=14,
+        fontweight="bold",
+        pad=15,
+    )
+    ax_p.set_xlabel("Activo / Empresa", fontsize=12, labelpad=10)
+    ax_p.set_ylabel("Ponderación en el Portafolio (%)", fontsize=12, labelpad=10)
+    ax_p.set_ylim(0, float(df_melted["Ponderación (%)"].max()) + 8)
+
+    for p in bar_p.patches:
+        height = p.get_height()
+        if height > 0:
+            ax_p.annotate(
+                f"{height:.1f}%",
+                (p.get_x() + p.get_width() / 2.0, height),
+                ha="center",
+                va="bottom",
+                fontsize=9,
+                fontweight="bold",
+                color="#444444",
+                xytext=(0, 3),
+                textcoords="offset points",
+            )
+    ax_p.legend(title="Periodo Histórico", fontsize=11, title_fontsize=12, loc="upper right")
+    plt.tight_layout()
+    st.pyplot(fig_pesos)
+    plt.close(fig_pesos)
+
+    fig_pie, axs = plt.subplots(1, 3, figsize=(18, 6))
+    periodos_lista = ["1 Año", "2 Años", "3 Años"]
+    colores = ["#ff9999", "#66b3ff", "#99ff99", "#ffcc99", "#c2c2f0", "#ffb3e6"]
+
+    for idx, per in enumerate(periodos_lista):
+        col_name = f"Peso {per} (%)"
+        datos_pastel = df_pesos_macro[df_pesos_macro[col_name] > 0]
+        axs[idx].pie(
+            datos_pastel[col_name],
+            labels=datos_pastel["Empresa / Activo"],
+            autopct="%1.1f%%",
+            startangle=140,
+            colors=colores[: len(datos_pastel)],
+            textprops={"fontsize": 11, "weight": "bold"},
+            wedgeprops={"edgecolor": "w", "linewidth": 1.5},
+        )
+        axs[idx].set_title(f"Asignación MSR - {per}", fontsize=14, fontweight="bold", pad=10
