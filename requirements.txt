@@ -1,11 +1,11 @@
+
+Plaintext
 streamlit
-numpy
-pandas
 yfinance
-plotly
-scipy
+pandas
+numpy
 matplotlib
 seaborn
-yfinance
+plotly
 scipy
-```[cite: 5, 6]
+```[cite: 7]
