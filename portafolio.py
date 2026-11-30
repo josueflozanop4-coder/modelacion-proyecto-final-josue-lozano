@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Aplicación Streamlit - Portafolio Mexicano vs. Portafolio Americano
+Aplicación Streamlit - Portafolio Mexicano, Americano y Portafolio General (GMV)
 """
 
 import numpy as np
@@ -9,13 +9,14 @@ import yfinance as yf
 import matplotlib.pyplot as plt
 import seaborn as sns
 import plotly.graph_objects as go
+from scipy.optimize import minimize
 import streamlit as st
 
 # ==========================================
 # 1. CONFIGURACIÓN GENERAL
 # ==========================================
 st.set_page_config(
-    page_title="Portafolios Mexicano y Americano",
+    page_title="Portafolios Mexicano, Americano y General",
     page_icon="📈",
     layout="wide",
 )
@@ -52,6 +53,12 @@ CONFIG_PORTAFOLIOS = {
     },
 }
 
+TASAS_RF_GLOBAL_PROMEDIO = {
+    "1 Año":  {"cetes": 6.81 / 100.0, "tbills": 3.60 / 100.0},
+    "2 Años": {"cetes": 6.81 / 100.0, "tbills": 3.60 / 100.0},
+    "3 Años": {"cetes": 11.00 / 100.0, "tbills": 5.25 / 100.0},
+}
+
 # ==========================================
 # 2. PARÁMETROS COMPARTIDOS (SIDEBAR)
 # ==========================================
@@ -67,7 +74,7 @@ ponderacion_acciones = (
     st.sidebar.slider("Peso Acciones (%)", min_value=10, max_value=95, value=70, step=5) / 100.0
 )
 ponderacion_rf = round(1.0 - ponderacion_acciones, 4)
-st.sidebar.caption(f"Peso Activo Libre de Riesgo: **{ponderacion_rf * 100:.0f}%**")
+st.sidebar.caption(f"Peso Renta Fija / Activo Libre de Riesgo: **{ponderacion_rf * 100:.0f}%**")
 
 st.sidebar.subheader("Macro-Simulación Monte Carlo")
 num_bloques = st.sidebar.number_input("Número de bloques", min_value=50, max_value=2000, value=1000, step=50)
@@ -76,6 +83,11 @@ sims_por_bloque = st.sidebar.number_input(
 )
 n_puntos_nube = st.sidebar.number_input(
     "Puntos en nube interactiva (Plotly)", min_value=500, max_value=8000, value=3000, step=500
+)
+
+st.sidebar.subheader("Portafolio General (GMV)")
+inversion_total = st.sidebar.number_input(
+    "Capital total global ($ MXN)", min_value=10000.0, value=1000000.0, step=50000.0, format="%.2f"
 )
 
 periodos = {
@@ -210,404 +222,53 @@ def ejecutar_macro_simulacion(
     return df_pesos, df_metricas, resumen_periodos, col_rend_resumen
 
 
-# ==========================================
-# 4. RENDERIZADO DE CADA PORTAFOLIO
-# ==========================================
-def renderizar_portafolio(clave_mercado: str):
-    cfg = CONFIG_PORTAFOLIOS[clave_mercado]
-    empresas = cfg["empresas"]
+def _volatilidad_portafolio(pesos: np.ndarray, cov_matriz: np.ndarray) -> float:
+    return float(np.sqrt(np.maximum(np.dot(pesos.T, np.dot(cov_matriz, pesos)), 1e-16)))
 
-    st.header(cfg["encabezado"])
-    st.caption(f"Activos de renta variable: **{', '.join(empresas)}** | Activo libre de riesgo: **{cfg['activo_rf']}**")
 
-    # --- A. ANÁLISIS HISTÓRICO POR PERIODO ---
-    st.subheader("1. Análisis Histórico y Matriz de Covarianza por Periodo")
-    periodo_hist = st.selectbox(
-        "Selecciona el periodo histórico:",
-        options=["1 Año", "2 Años", "3 Años"],
-        key=f"hist_periodo_{clave_mercado}",
-    )
-    f_inicio = periodos[periodo_hist]
+@st.cache_data(show_spinner=False)
+def ejecutar_optimizacion_global(
+    fecha_fin_str: str,
+    ponderacion_acc: float,
+    ponderacion_rf_tot: float,
+    capital_total: float,
+):
+    activos_mx = CONFIG_PORTAFOLIOS["mx"]["empresas"]
+    activos_us = CONFIG_PORTAFOLIOS["us"]["empresas"]
+    todos_activos = tuple(activos_mx + activos_us)
 
-    with st.spinner(f"Descargando precios ({clave_mercado.upper()}) - {periodo_hist}..."):
-        datos = descargar_precios(tuple(empresas), f_inicio.strftime("%Y-%m-%d"), fecha_fin.strftime("%Y-%m-%d"))
+    ponderacion_cetes = ponderacion_rf_tot * 0.5
+    ponderacion_tbills = ponderacion_rf_tot * 0.5
 
-    if datos.empty:
-        st.warning("No se obtuvieron datos de precios para el rango o tickers seleccionados.")
-        return
+    f_fin = pd.to_datetime(fecha_fin_str)
+    periodos_global = {
+        "1 Año": f_fin - pd.DateOffset(years=1),
+        "2 Años": f_fin - pd.DateOffset(years=2),
+        "3 Años": f_fin - pd.DateOffset(years=3),
+    }
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown(f"**Primeras filas de precios de cierre ({periodo_hist})**")
-        st.dataframe(datos.head(), use_container_width=True)
-    with c2:
-        st.markdown(f"**Resumen estadístico de precios ({periodo_hist})**")
-        st.dataframe(datos.describe(), use_container_width=True)
+    pesos_globales_periodos = {}
+    metricas_globales_periodos = {}
 
-    fig_base100, ax_b = plt.subplots(figsize=(12, 5))
-    for columna in datos.columns:
-        serie_limpia = datos[columna].dropna()
-        if not serie_limpia.empty:
-            serie_normalizada = (datos[columna] / serie_limpia.iloc[0]) * 100.0
-            ax_b.plot(datos.index, serie_normalizada, label=columna, linewidth=1.5)
+    for periodo_nombre, f_inicio in periodos_global.items():
+        datos = descargar_precios(todos_activos, f_inicio.strftime("%Y-%m-%d"), f_fin.strftime("%Y-%m-%d"))
+        rend_log = np.log(datos / datos.shift(1)).dropna()
+        cov_anualizada = (rend_log.cov() * 252).reindex(index=list(todos_activos), columns=list(todos_activos))
+        rend_anualizado = (rend_log.mean() * 252).reindex(list(todos_activos))
 
-    ax_b.set_title(f"Rendimiento Relativo (Base 100) - {periodo_hist}", fontsize=14, fontweight="bold")
-    ax_b.set_xlabel("Fecha", fontsize=12)
-    ax_b.set_ylabel("Valor Normalizado (Base 100)", fontsize=12)
-    ax_b.legend(title="Empresas", bbox_to_anchor=(1.05, 1), loc="upper left")
-    ax_b.grid(True, linestyle="--", alpha=0.6)
-    plt.tight_layout()
-    st.pyplot(fig_base100)
-    plt.close(fig_base100)
+        num_activos = len(todos_activos)
+        restricciones = ({"type": "eq", "fun": lambda x: np.sum(x) - 1.0},)
+        limites = tuple((0.0, 1.0) for _ in range(num_activos))
+        pesos_iniciales = np.array([1.0 / num_activos] * num_activos)
 
-    rendimientos_log = np.log(datos / datos.shift(1)).dropna()
-    cov_anualizada = rendimientos_log.cov() * 252
-
-    st.markdown(f"**Matriz de Covarianza Anualizada ({periodo_hist})**")
-    col_cov_t, col_cov_g = st.columns([1, 1.2])
-    with col_cov_t:
-        st.dataframe(cov_anualizada.style.format("{:.6f}"), use_container_width=True)
-    with col_cov_g:
-        fig_hm, ax_hm = plt.subplots(figsize=(7, 5))
-        sns.heatmap(cov_anualizada, annot=True, cmap="YlGnBu", fmt=".4f", ax=ax_hm)
-        ax_hm.set_title(f"Matriz de Covarianza Anualizada ({periodo_hist})", fontsize=13, fontweight="bold")
-        plt.tight_layout()
-        st.pyplot(fig_hm)
-        plt.close(fig_hm)
-
-    st.divider()
-
-    # --- B. MACRO-SIMULACIÓN SHARPE RATIO ---
-    st.subheader(
-        f"2. Macro-Simulación Sharpe Ratio ({ponderacion_acciones*100:.0f}% Acciones + "
-        f"{ponderacion_rf*100:.0f}% {cfg['etiqueta_rf']})"
-    )
-
-    with st.spinner(f"Ejecutando {int(num_bloques):,} bloques de {int(sims_por_bloque):,} simulaciones..."):
-        df_pesos_macro, df_metricas_macro, resumen_macro_periodos, col_rend_resumen = ejecutar_macro_simulacion(
-            clave_mercado,
-            fecha_fin.strftime("%Y-%m-%d"),
-            ponderacion_acciones,
-            ponderacion_rf,
-            int(num_bloques),
-            int(sims_por_bloque),
-            int(semilla_aleatoria),
+        resultado = minimize(
+            _volatilidad_portafolio,
+            pesos_iniciales,
+            args=(cov_anualizada.values,),
+            method="SLSQP",
+            bounds=limites,
+            constraints=restricciones,
         )
 
-    st.markdown("**Distribución Final de Pesos Combinados**")
-    st.dataframe(df_pesos_macro, use_container_width=True)
-
-    st.markdown("**Resumen de Métricas del Máximo Global Absoluto**")
-    st.dataframe(df_metricas_macro, use_container_width=True)
-
-    fig_rend, ax_r = plt.subplots(figsize=(10, 6))
-    bar_r = sns.barplot(
-        x="Periodo Histórico",
-        y=col_rend_resumen,
-        data=df_metricas_macro,
-        palette="viridis",
-        hue="Periodo Histórico",
-        legend=False,
-        ax=ax_r,
-    )
-    ax_r.set_title(
-        f"Comparativa de Rendimientos Esperados ({ponderacion_acciones*100:.0f}/{ponderacion_rf*100:.0f}) por Periodo",
-        fontsize=14,
-        fontweight="bold",
-    )
-    ax_r.set_xlabel("Periodo Histórico", fontsize=12)
-    ax_r.set_ylabel("Rendimiento Esperado Anual (%)", fontsize=12)
-    max_y = float(df_metricas_macro[col_rend_resumen].max())
-    ax_r.set_ylim(0, max_y + 5 if max_y > 0 else 10)
-
-    for p in bar_r.patches:
-        height = p.get_height()
-        ax_r.annotate(
-            f"{height:.2f}%",
-            (p.get_x() + p.get_width() / 2.0, height),
-            ha="center",
-            va="bottom",
-            fontsize=11,
-            fontweight="bold",
-            xytext=(0, 5),
-            textcoords="offset points",
-        )
-    plt.tight_layout()
-    st.pyplot(fig_rend)
-    plt.close(fig_rend)
-
-    df_melted = pd.melt(
-        df_pesos_macro,
-        id_vars=["Empresa / Activo"],
-        value_vars=["Peso 1 Año (%)", "Peso 2 Años (%)", "Peso 3 Años (%)"],
-        var_name="Periodo",
-        value_name="Ponderación (%)",
-    )
-    df_melted["Periodo"] = df_melted["Periodo"].str.replace("Peso ", "", regex=False).str.replace(" (%)", "", regex=False)
-
-    fig_pesos, ax_p = plt.subplots(figsize=(12, 7))
-    bar_p = sns.barplot(
-        x="Empresa / Activo",
-        y="Ponderación (%)",
-        hue="Periodo",
-        data=df_melted,
-        palette="Set2",
-        ax=ax_p,
-    )
-    ax_p.set_title(
-        "Comparativa de Asignación de Activos (Pesos %) - Portafolios MSR por Periodo",
-        fontsize=14,
-        fontweight="bold",
-        pad=15,
-    )
-    ax_p.set_xlabel("Activo / Empresa", fontsize=12, labelpad=10)
-    ax_p.set_ylabel("Ponderación en el Portafolio (%)", fontsize=12, labelpad=10)
-    ax_p.set_ylim(0, float(df_melted["Ponderación (%)"].max()) + 8)
-
-    for p in bar_p.patches:
-        height = p.get_height()
-        if height > 0:
-            ax_p.annotate(
-                f"{height:.1f}%",
-                (p.get_x() + p.get_width() / 2.0, height),
-                ha="center",
-                va="bottom",
-                fontsize=9,
-                fontweight="bold",
-                color="#444444",
-                xytext=(0, 3),
-                textcoords="offset points",
-            )
-    ax_p.legend(title="Periodo Histórico", fontsize=11, title_fontsize=12, loc="upper right")
-    plt.tight_layout()
-    st.pyplot(fig_pesos)
-    plt.close(fig_pesos)
-
-    fig_pie, axs = plt.subplots(1, 3, figsize=(18, 6))
-    periodos_lista = ["1 Año", "2 Años", "3 Años"]
-    colores = ["#ff9999", "#66b3ff", "#99ff99", "#ffcc99", "#c2c2f0", "#ffb3e6"]
-
-    for idx, per in enumerate(periodos_lista):
-        col_name = f"Peso {per} (%)"
-        datos_pastel = df_pesos_macro[df_pesos_macro[col_name] > 0]
-        axs[idx].pie(
-            datos_pastel[col_name],
-            labels=datos_pastel["Empresa / Activo"],
-            autopct="%1.1f%%",
-            startangle=140,
-            colors=colores[: len(datos_pastel)],
-            textprops={"fontsize": 11, "weight": "bold"},
-            wedgeprops={"edgecolor": "w", "linewidth": 1.5},
-        )
-        axs[idx].set_title(f"Asignación MSR - {per}", fontsize=14, fontweight="bold", pad=10)
-
-    plt.suptitle(
-        f"Distribución del Portafolio Combinado {ponderacion_acciones*100:.0f}% Renta Variable / "
-        f"{ponderacion_rf*100:.0f}% {cfg['etiqueta_rf']}",
-        fontsize=16,
-        fontweight="bold",
-        y=1.05,
-    )
-    plt.tight_layout()
-    st.pyplot(fig_pie)
-    plt.close(fig_pie)
-
-    st.divider()
-
-    # --- C. ANIMACIÓN INTERACTIVA CML (PLOTLY) ---
-    st.subheader("3. Animación Interactiva CML y Portafolio Tangente (MSR)")
-    periodo_anim = st.selectbox(
-        "Selecciona el periodo para la animación CML:",
-        options=["1 Año", "2 Años", "3 Años"],
-        key=f"anim_periodo_{clave_mercado}",
-    )
-
-    datos_periodo_macro = resumen_macro_periodos[periodo_anim]
-    sharpe_max_real = datos_periodo_macro["Max_Sharpe_Global"]
-    rf_optima = datos_periodo_macro[cfg["clave_tasa"]] / 100.0
-    rend_optimo_real = datos_periodo_macro["Rendimiento_Comb (%)"] / 100.0
-    vol_optimo_real = datos_periodo_macro["Volatilidad_Comb (%)"] / 100.0
-
-    fecha_inicio_anim = periodos[periodo_anim]
-    datos_p_anim = descargar_precios(
-        tuple(empresas), fecha_inicio_anim.strftime("%Y-%m-%d"), fecha_fin.strftime("%Y-%m-%d")
-    )
-    r_log_anim = np.log(datos_p_anim / datos_p_anim.shift(1)).dropna()
-    cov_anual_anim = r_log_anim.cov() * 252
-    rend_anual_anim = r_log_anim.mean() * 252
-    num_activos_anim = len(empresas)
-
-    np.random.seed(42)
-    pesos_nube = np.random.random((int(n_puntos_nube), num_activos_anim))
-    pesos_nube /= pesos_nube.sum(axis=1, keepdims=True)
-
-    rend_acc_nube = np.dot(pesos_nube, rend_anual_anim.values)
-    var_acc_nube = np.einsum("ij,jk,ik->i", pesos_nube, cov_anual_anim.values, pesos_nube)
-    vol_acc_nube = np.sqrt(np.maximum(var_acc_nube, 1e-12))
-
-    vol_comb_nube = ponderacion_acciones * vol_acc_nube
-    rend_comb_nube = (ponderacion_acciones * rend_acc_nube) + (ponderacion_rf * rf_optima)
-    sharpe_nube = (rend_comb_nube - rf_optima) / vol_comb_nube
-
-    x_init = vol_comb_nube
-    y_init = rend_comb_nube
-    s_init = sharpe_nube
-
-    x_cml_init = [0.0, vol_optimo_real, vol_optimo_real * 1.3]
-    y_cml_init = [rf_optima, rend_optimo_real, rf_optima + (sharpe_max_real * vol_optimo_real * 1.3)]
-
-    tasas_animadas = np.linspace(rf_optima * 1.5, rf_optima, 5)
-
-    fig = go.Figure(
-        data=[
-            go.Scatter(
-                x=x_init * 100,
-                y=y_init * 100,
-                mode="markers",
-                marker=dict(
-                    size=4,
-                    color=s_init,
-                    colorscale="Viridis",
-                    showscale=True,
-                    colorbar=dict(title="Sharpe Ratio"),
-                ),
-                text=[
-                    f"Rendimiento: {r*100:.2f}%<br>Volatilidad: {v*100:.2f}%<br>Sharpe: {s:.4f}"
-                    for r, v, s in zip(y_init, x_init, s_init)
-                ],
-                hoverinfo="text",
-                name=f"Portafolios Posibles ({ponderacion_acciones*100:.0f}/{ponderacion_rf*100:.0f})",
-            ),
-            go.Scatter(
-                x=[0.0],
-                y=[rf_optima * 100],
-                mode="markers+text",
-                marker=dict(size=11, color="green", symbol="square"),
-                text=[f"{cfg['etiqueta_rf']} óptimo: {rf_optima*100:.2f}%"],
-                textposition="top right",
-                hoverinfo="text",
-                name=f"R_f ({cfg['etiqueta_rf']})",
-            ),
-            go.Scatter(
-                x=[vol_optimo_real * 100],
-                y=[rend_optimo_real * 100],
-                mode="markers",
-                marker=dict(size=15, color="red", symbol="star", line=dict(color="black", width=1.5)),
-                text=[
-                    f"<b>MSR MACRO-OPTIMAL</b><br>Rendimiento: {rend_optimo_real*100:.2f}%<br>"
-                    f"Volatilidad: {vol_optimo_real*100:.2f}%<br>Sharpe Max: {sharpe_max_real:.4f}"
-                ],
-                hoverinfo="text",
-                name="MSR Real (Consistente)",
-            ),
-            go.Scatter(
-                x=[val * 100 for val in x_cml_init],
-                y=[val * 100 for val in y_cml_init],
-                mode="lines",
-                line=dict(color="red", width=2.5, dash="dash"),
-                text=[f"CML Tangente Perfecta (Sharpe: {sharpe_max_real:.4f})"] * 3,
-                hoverinfo="text",
-                name="Línea de Mercado de Capitales",
-            ),
-        ],
-        layout=go.Layout(
-            title=(
-                f"<b>CML y Portafolio Tangente MSR Real ({periodo_anim})</b><br>"
-                f"<sup>Sincronizado al 100% con los resultados de la macro-simulación</sup>"
-            ),
-            xaxis=dict(title="Volatilidad del Portafolio Combinado (%)", range=[-0.5, float(np.max(x_init * 100)) + 2.0]),
-            yaxis=dict(
-                title="Rendimiento Esperado Combinado (%)",
-                range=[(rf_optima * 100) - 2.0, float(np.max(y_init * 100)) + 3.0],
-            ),
-            template="plotly_white",
-            height=600,
-            updatemenus=[
-                dict(
-                    type="buttons",
-                    showactive=False,
-                    x=0.1,
-                    y=1.15,
-                    buttons=[
-                        dict(
-                            label="▶ Reproducir Animación",
-                            method="animate",
-                            args=[None, dict(frame=dict(duration=200, redraw=True), fromcurrent=True)],
-                        ),
-                        dict(
-                            label="⏸ Pausar",
-                            method="animate",
-                            args=[[None], dict(frame=dict(duration=0, redraw=False), mode="immediate")],
-                        ),
-                    ],
-                )
-            ],
-        ),
-    )
-
-    frames = []
-    for idx, rf_temp in enumerate(tasas_animadas):
-        rend_comb_temp = (ponderacion_acciones * rend_acc_nube) + (ponderacion_rf * rf_temp)
-        sharpe_temp = (rend_comb_temp - rf_temp) / vol_comb_nube
-
-        rend_optimo_temp = (rend_optimo_real - rf_optima) * (rf_temp / rf_optima) + rf_temp
-        sharpe_temp_real = (rend_optimo_temp - rf_temp) / vol_optimo_real
-
-        x_cml_temp = [0.0, vol_optimo_real, vol_optimo_real * 1.3]
-        y_cml_temp = [rf_temp, rend_optimo_temp, rf_temp + (sharpe_temp_real * vol_optimo_real * 1.3)]
-
-        hover_nube = [
-            f"Rendimiento: {r*100:.2f}%<br>Volatilidad: {v*100:.2f}%<br>Sharpe: {s:.4f}"
-            for r, v, s in zip(rend_comb_temp, vol_comb_nube, sharpe_temp)
-        ]
-
-        frames.append(
-            go.Frame(
-                data=[
-                    go.Scatter(
-                        x=vol_comb_nube * 100,
-                        y=rend_comb_temp * 100,
-                        marker=dict(color=sharpe_temp),
-                        text=hover_nube,
-                    ),
-                    go.Scatter(
-                        x=[0.0],
-                        y=[rf_temp * 100],
-                        text=[f"{cfg['etiqueta_rf']}: {rf_temp*100:.2f}%"],
-                    ),
-                    go.Scatter(
-                        x=[vol_optimo_real * 100],
-                        y=[rend_optimo_temp * 100],
-                        text=[
-                            f"<b>MSR EN CONVERGENCIA</b><br>Rendimiento: {rend_optimo_temp*100:.2f}%<br>"
-                            f"Volatilidad: {vol_optimo_real*100:.2f}%<br>Sharpe Max: {sharpe_temp_real:.4f}"
-                        ],
-                    ),
-                    go.Scatter(
-                        x=[val * 100 for val in x_cml_temp],
-                        y=[val * 100 for val in y_cml_temp],
-                    ),
-                ],
-                name=f"frame_{clave_mercado}_{periodo_anim}_{idx}",
-            )
-        )
-
-    fig.frames = frames
-    st.plotly_chart(fig, use_container_width=True)
-
-
-# ==========================================
-# 5. DOS PESTAÑAS PRINCIPALES
-# ==========================================
-st.title("📊 Modelación de Portafolios de Inversión")
-
-tab_mx, tab_us = st.tabs([
-    CONFIG_PORTAFOLIOS["mx"]["titulo_pestana"],
-    CONFIG_PORTAFOLIOS["us"]["titulo_pestana"],
-])
-
-with tab_mx:
-    renderizar_portafolio("mx")
-
-with tab_us:
-    renderizar_portafolio("us")
+        pesos_rv_optimos = np.round(resultado.x, 4)
+        pesos_rv_optimos /= pesos
