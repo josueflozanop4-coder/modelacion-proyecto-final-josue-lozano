@@ -848,11 +848,11 @@ def renderizar_portafolio_general():
             wedgeprops={"edgecolor": "w", "linewidth": 1.2},
         )
         axs_g[idx].set_title(
-            f"Distribución Global - {periodo}",
-({ponderacion_acciones*100:.0f}% RV + {ponderacion_rf*100:.0f}% Renta Fija)",
-            fontsize=13,
-            fontweight="bold",
-        )
+        
+    f"Distribución Global - {periodo}\n({ponderacion_acciones*100:.0f}% RV + {ponderacion_rf*100:.0f}% Renta Fija)",
+    fontsize=13,
+    fontweight="bold",
+)
 
     plt.suptitle(
         f"Asignación del Portafolio Global de Mínima Varianza ({ponderacion_acciones*100:.0f}/{ponderacion_rf*100:.0f}) - ${inversion_total:,.2f} MXN",
