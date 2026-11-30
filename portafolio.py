@@ -778,94 +778,6 @@ def renderizar_portafolio(clave_mercado: str):
     st.plotly_chart(fig, use_container_width=True)
 
 
-
-
-@st.cache_data(show_spinner=False)
-def ejecutar_simulacion_bootstrap_global(
-    fecha_fin_str: str,
-    pesos_globales_periodos: dict,
-    capital_total: float,
-    num_simulaciones_bs: int = 10000,
-    dias_proyeccion: int = 252,
-    stop_loss_limite: float = -0.10,
-    seed: int = 42,
-):
-    activos_mx = ["AMXB.MX", "BIMBOA.MX", "CEMEXCPO.MX", "KIMBERA.MX", "WALMEX.MX"]
-    activos_us = ["AAPL", "AMZN", "MSFT", "NVDA", "TSLA"]
-    todos_activos = activos_mx + activos_us
-
-    f_fin = pd.to_datetime(fecha_fin_str)
-    periodos_global = {
-        "1 Año": f_fin - pd.DateOffset(years=1),
-        "2 Años": f_fin - pd.DateOffset(years=2),
-        "3 Años": f_fin - pd.DateOffset(years=3),
-    }
-
-    dfs_resultados_periodos = {}
-    np.random.seed(seed)
-
-    for periodo_nombre in ["1 Año", "2 Años", "3 Años"]:
-        pesos_rv = pesos_globales_periodos[periodo_nombre]
-        fecha_inicio_sim = periodos_global[periodo_nombre].strftime("%Y-%m-%d")
-        datos_sim = descargar_precios(tuple(todos_activos), fecha_inicio_sim, f_fin.strftime("%Y-%m-%d"))
-        if datos_sim.empty or len(datos_sim) < 2:
-            dfs_resultados_periodos[periodo_nombre] = pd.DataFrame()
-            continue
-
-        rend_diarios = datos_sim.pct_change().dropna()
-        resultados_bootstrap = []
-
-        for i, activo in enumerate(todos_activos):
-            rend_activo = rend_diarios[activo].values
-
-            # Simulación Bootstrap (remuestreo con reemplazo)
-            indices = np.random.choice(len(rend_activo), size=(dias_proyeccion, num_simulaciones_bs), replace=True)
-            rend_simulados = rend_activo[indices]
-
-            # Calcular rendimientos acumulados secuenciales para evaluar el Stop Loss diario
-            precios_acumulados = np.cumprod(1 + rend_simulados, axis=0) - 1
-
-            # Aplicar Stop Loss individual del 10%
-            rend_finales = []
-            for sim in range(num_simulaciones_bs):
-                trayectoria = precios_acumulados[:, sim]
-                primer_quiebre = np.where(trayectoria <= stop_loss_limite)[0]
-                if len(primer_quiebre) > 0:
-                    rend_finales.append(stop_loss_limite)
-                else:
-                    rend_finales.append(trayectoria[-1])
-
-            rend_finales = np.array(rend_finales)
-
-            # Métricas estadísticas
-            rend_medio = np.mean(rend_finales) * 100
-            volatilidad = np.std(rend_finales) * 100
-            var_5_pct = np.percentile(rend_finales, 5)
-
-            # Peso estratégico y asignación de capital
-            peso_activo = pesos_rv[i]
-            monto_asignado = peso_activo * capital_total
-
-            # Calcular VaR monetario y Cut-Off monetario al 5%
-            var_5_monetario = abs(var_5_pct * monto_asignado)
-            cutoff_5_monetario = abs(var_5_pct * monto_asignado)
-
-            resultados_bootstrap.append({
-                "Activo": activo,
-                "Ponderación RV Global (%)": np.round(peso_activo * 100, 2),
-                "Monto Asignado ($ MXN)": np.round(monto_asignado, 2),
-                "Rendimiento Esperado BS (%)": np.round(rend_medio, 2),
-                "Volatilidad BS (%)": np.round(volatilidad, 2),
-                "VaR (5%) ($ MXN)": np.round(var_5_monetario, 2),
-                "Cut-Off 5% ($ MXN)": np.round(cutoff_5_monetario, 2),
-                "Stop Loss": "10.0%",
-            })
-
-        dfs_resultados_periodos[periodo_nombre] = pd.DataFrame(resultados_bootstrap)
-
-    return dfs_resultados_periodos
-
-
 def renderizar_portafolio_general():
     st.header("Optimización del Portafolio General (Mínima Varianza Global - GMV)")
     st.markdown(
@@ -936,7 +848,8 @@ def renderizar_portafolio_general():
             wedgeprops={"edgecolor": "w", "linewidth": 1.2},
         )
         axs_g[idx].set_title(
-            f"Distribución Global - {periodo}\n({ponderacion_acciones*100:.0f}% RV + {ponderacion_rf*100:.0f}% Renta Fija)",
+            f"Distribución Global - {periodo}
+({ponderacion_acciones*100:.0f}% RV + {ponderacion_rf*100:.0f}% Renta Fija)",
             fontsize=13,
             fontweight="bold",
         )
@@ -1106,31 +1019,369 @@ def renderizar_portafolio_general():
 
     st.divider()
 
-    st.subheader("6. Simulación Bootstrap (10,000 Escenarios) con Stop Loss del 10%")
-    st.caption(
-        f"Proyección a **252 días de trading** con remuestreo con reemplazo (10,000 simulaciones), "
-        f"Stop Loss individual del **10.0%** y capital base de **${inversion_total:,.2f} MXN**."
-    )
+    st.subheader("6. Análisis Integral Bootstrap + Stop-Loss (-10% -> Refugio RF) + Tipo de Cambio")
 
-    with st.spinner("Corriendo Simulación Bootstrap (10,000 escenarios) para los 3 horizontes..."):
-        dfs_resultados_periodos = ejecutar_simulacion_bootstrap_global(
-            fecha_fin.strftime("%Y-%m-%d"),
-            pesos_globales_periodos,
-            float(inversion_total),
-            num_simulaciones_bs=10000,
-            dias_proyeccion=252,
-            stop_loss_limite=-0.10,
-            seed=42,
-        )
+    # ==============================================================================
+    # TABLAS DETALLADAS DE SIMULACIÓN BOOTSTRAP CON STOP-LOSS (-10% -> REFUGIO RF)
+    # Y EFECTO CAMBIARIO (USD/MXN) POR HORIZONTE (1 AÑO, 2 AÑOS, 3 AÑOS)
+    # ==============================================================================
+    activos_mx = CONFIG_PORTAFOLIOS["mx"]["empresas"]
+    activos_us = CONFIG_PORTAFOLIOS["us"]["empresas"]
+    todos_activos = activos_mx + activos_us
+    ponderacion_rf_total = ponderacion_rf
 
-    for periodo_nombre in ["1 Año", "2 Años", "3 Años"]:
-        df_periodo = dfs_resultados_periodos.get(periodo_nombre, pd.DataFrame())
-        st.markdown(f"**TABLA DE SIMULACIÓN BOOTSTRAP (10,000 ESCENARIOS) — HORIZONTE: {periodo_nombre.upper()}**")
-        if not df_periodo.empty:
-            st.dataframe(df_periodo, use_container_width=True)
-        else:
-            st.warning(f"No se pudieron generar resultados Bootstrap para el horizonte {periodo_nombre}.")
+    periodos_global = {
+        "1 Año": fecha_fin - pd.DateOffset(years=1),
+        "2 Años": fecha_fin - pd.DateOffset(years=2),
+        "3 Años": fecha_fin - pd.DateOffset(years=3),
+    }
 
+    # Tasas libres de riesgo triangulares para simular diariamente el refugio y la renta fija
+    tasas_cetes_refugio = {
+        "1 Año":  {"min": 0.0613, "moda": 0.0681, "max": 0.0747},
+        "2 Años": {
+            "min": 0.0613,
+            "moda": 0.0681,
+            "max": 0.1040
+        },
+        "3 Años": {
+            "min": 0.0613,
+            "moda": 0.1100,
+            "max": 0.1130
+        }
+    }
+
+    tasas_tbills_refugio = {
+        "1 Año":  {"min": 0.0352, "moda": 0.0360, "max": 0.0399},
+        "2 Años": {
+            "min": 0.0352,
+            "moda": 0.0360,
+            "max": 0.0465
+        },
+        "3 Años": {
+            "min": 0.0352,
+            "moda": 0.0525,
+            "max": 0.0536
+        }
+    }
+
+    num_sim_tablas = 10000
+    dias_sim_tablas = 252
+    stop_loss_umbral = -0.10
+
+    tablas_distribucion_dinamica = {}
+    tablas_resultados_porcentajes = {}
+    tablas_resultados_nominales = {}
+    tablas_ranking_stoploss = {}
+
+    np.random.seed(42)
+
+    with st.spinner("Ejecutando Análisis Integral Bootstrap + Stop-Loss + Tipo de Cambio..."):
+        for periodo_nombre in ['1 Año', '2 Años', '3 Años']:
+            st.markdown("---")
+            st.markdown(f"### ANÁLISIS INTEGRAL BOOTSTRAP + STOP-LOSS (-10% -> REFUGIO RF) + TIPO DE CAMBIO | {periodo_nombre.upper()}")
+
+            fecha_inicio_p = periodos_global[periodo_nombre].strftime('%Y-%m-%d')
+            fecha_fin_p = fecha_fin.strftime('%Y-%m-%d')
+
+            # Descargar precios de acciones y tipo de cambio USD/MXN
+            datos_activos = descargar_precios(tuple(todos_activos), fecha_inicio_p, fecha_fin_p)
+            datos_fx = descargar_precios(('MXN=X',), fecha_inicio_p, fecha_fin_p)
+            if isinstance(datos_fx, pd.DataFrame) and not datos_fx.empty:
+                datos_fx = datos_fx.iloc[:, 0]
+
+            rend_diarios_act = datos_activos.pct_change().dropna()
+            rend_diarios_fx = datos_fx.pct_change().dropna().values if len(datos_fx) > 1 else np.array([])
+            if len(rend_diarios_fx) == 0:
+                rend_diarios_fx = np.zeros(len(rend_diarios_act))
+
+            tc_spot = float(datos_fx.iloc[-1]) if len(datos_fx) > 0 else 20.00
+
+            # Pesos de Renta Variable del Portafolio Global (suman 0.70)
+            pesos_rv = pesos_globales_periodos[periodo_nombre]
+            pesos_rv_mx = pesos_rv[:5]
+            pesos_rv_us = pesos_rv[5:]
+
+            w_rv_mx = float(np.sum(pesos_rv_mx))
+            w_rv_us = float(np.sum(pesos_rv_us))
+
+            # Distribución dinámica de Renta Fija proporcional (30/70 respecto a cada mercado)
+            w_rf_mx = w_rv_mx * (ponderacion_rf_total / ponderacion_acciones)
+            w_rf_us = w_rv_us * (ponderacion_rf_total / ponderacion_acciones)
+
+            inv_rv_mx = w_rv_mx * inversion_total
+            inv_rf_mx = w_rf_mx * inversion_total
+            inv_rv_us_mxn = w_rv_us * inversion_total
+            inv_rf_us_mxn = w_rf_us * inversion_total
+
+            inv_rv_us_usd = inv_rv_us_mxn / tc_spot
+            inv_rf_us_usd = inv_rf_us_mxn / tc_spot
+
+            # --------------------------------------------------------------------------
+            # TABLA 1: Distribución Dinámica del Capital Total
+            # --------------------------------------------------------------------------
+            df_dist_dinamica = pd.DataFrame({
+                'Componente / Mercado': [
+                    'Acciones México (Optimizado W)',
+                    'Deuda México (CETES)',
+                    'Acciones EE. UU. (Optimizado W en USD)',
+                    'Deuda EE. UU. (T-Bills en USD)'
+                ],
+                'Peso Dinámico (Mín. Varianza)': [
+                    f"{w_rv_mx * 100:.2f}%",
+                    f"{w_rf_mx * 100:.2f}%",
+                    f"{w_rv_us * 100:.2f}%",
+                    f"{w_rf_us * 100:.2f}%"
+                ],
+                'Inversión Asignada (MXN)': [
+                    f"${inv_rv_mx:,.2f}",
+                    f"${inv_rf_mx:,.2f}",
+                    f"${inv_rv_us_mxn:,.2f}",
+                    f"${inv_rf_us_mxn:,.2f}"
+                ],
+                'Tipo de Instrumento': [
+                    'Renta Variable MX',
+                    'Renta Fija MX',
+                    'Renta Variable USA',
+                    'Renta Fija USA'
+                ]
+            })
+            tablas_distribucion_dinamica[periodo_nombre] = df_dist_dinamica
+
+            # Simular tasas diarias de CETES y T-Bills (distribución triangular anual -> tasa diaria)
+            c_params = tasas_cetes_refugio[periodo_nombre]
+            t_params = tasas_tbills_refugio[periodo_nombre]
+
+            tasas_anuales_cetes = np.random.triangular(
+                c_params['min'], c_params['moda'], c_params['max'],
+                size=(dias_sim_tablas, num_sim_tablas)
+            )
+            tasas_anuales_tbills = np.random.triangular(
+                t_params['min'], t_params['moda'], t_params['max'],
+                size=(dias_sim_tablas, num_sim_tablas)
+            )
+
+            rend_diario_cetes = (1.0 + tasas_anuales_cetes) ** (1.0 / 252.0) - 1.0
+            rend_diario_tbills = (1.0 + tasas_anuales_tbills) ** (1.0 / 252.0) - 1.0
+
+            # Factor acumulado de refugio desde el día d hasta el día 252
+            factor_cetes_acum = np.cumprod(1.0 + rend_diario_cetes, axis=0)
+            factor_tbills_acum = np.cumprod(1.0 + rend_diario_tbills, axis=0)
+
+            factor_total_cetes = factor_cetes_acum[-1, :]
+            factor_total_tbills = factor_tbills_acum[-1, :]
+
+            # Simular trayectorias Bootstrap del Tipo de Cambio USD/MXN
+            idx_fx = np.random.choice(len(rend_diarios_fx), size=(dias_sim_tablas, num_sim_tablas), replace=True)
+            rend_sim_fx = rend_diarios_fx[idx_fx]
+            factor_fx = np.prod(1.0 + rend_sim_fx, axis=0)  # TC_final / TC_inicial
+
+            # Simular cada acción con Stop-Loss individual (-10% -> refugio en CETES o T-Bills)
+            factores_finales_activos = np.zeros((len(todos_activos), num_sim_tablas))
+            conteo_salidas_sl = []
+            for i, activo in enumerate(todos_activos):
+                rend_act = rend_diarios_act[activo].values
+                idx_act = np.random.choice(len(rend_act), size=(dias_sim_tablas, num_sim_tablas), replace=True)
+                rend_sim_act = rend_act[idx_act]
+
+                trayectorias = np.cumprod(1.0 + rend_sim_act, axis=0) - 1.0
+                es_mx = activo in activos_mx
+                factor_rf_acum = factor_cetes_acum if es_mx else factor_tbills_acum
+                factor_rf_total = factor_total_cetes if es_mx else factor_total_tbills
+
+                quiebres = trayectorias <= stop_loss_umbral
+                hubo_salida = np.any(quiebres, axis=0)
+                primer_dia_salida = np.argmax(quiebres, axis=0)
+
+                # Si no toca Stop-Loss, conserva el factor final de la acción
+                factor_activo = 1.0 + trayectorias[-1, :]
+
+                # Si toca Stop-Loss en el día d, sale con (1 + stop_loss_umbral) y se refugia en RF el resto del año
+                cols_salida = np.where(hubo_salida)[0]
+                if len(cols_salida) > 0:
+                    dias_salida = primer_dia_salida[cols_salida]
+                    crecimiento_rf_restante = factor_rf_total[cols_salida] / factor_rf_acum[dias_salida, cols_salida]
+                    factor_activo[cols_salida] = (1.0 + stop_loss_umbral) * crecimiento_rf_restante
+
+                factores_finales_activos[i, :] = factor_activo
+
+                # Registrar en Ranking de Salidas por Stop-Loss (solo activos con peso > 0)
+                if pesos_rv[i] > 0:
+                    veces_salio = int(np.sum(hubo_salida))
+                    conteo_salidas_sl.append({
+                        'Mercado': 'MX México' if es_mx else 'US EE. UU.',
+                        'Acción': activo.replace('.MX', ''),
+                        'Veces que Salió (-10%)': veces_salio,
+                        '_pct': (veces_salio / num_sim_tablas) * 100.0
+                    })
+
+            # --------------------------------------------------------------------------
+            # TABLA 4: Ranking de Salidas por Stop-Loss
+            # --------------------------------------------------------------------------
+            df_ranking = pd.DataFrame(conteo_salidas_sl).sort_values(
+                by='Veces que Salió (-10%)', ascending=False
+            ).reset_index(drop=True)
+            df_ranking['% de Simulaciones'] = df_ranking['_pct'].map(lambda x: f"{x:.2f}%")
+            df_ranking['Veces que Salió (-10%)'] = df_ranking['Veces que Salió (-10%)'].map(lambda x: f"{x:,}")
+            df_ranking = df_ranking.drop(columns=['_pct'])
+            tablas_ranking_stoploss[periodo_nombre] = df_ranking
+
+            # --------------------------------------------------------------------------
+            # CÁLCULO DE SERIES DE VALOR FINAL Y RENDIMIENTOS POR COMPONENTE (10,000 SIMS)
+            # --------------------------------------------------------------------------
+            # 1) Renta Variable México (MXN)
+            if inv_rv_mx > 0:
+                montos_ini_rv_mx = pesos_rv_mx * inversion_total
+                val_fin_rv_mx = np.dot(montos_ini_rv_mx, factores_finales_activos[:5, :])
+                ret_rv_mx = (val_fin_rv_mx / inv_rv_mx) - 1.0
+            else:
+                val_fin_rv_mx = np.zeros(num_sim_tablas)
+                ret_rv_mx = np.zeros(num_sim_tablas)
+
+            # 2) Renta Variable EE. UU. (USD y MXN)
+            if inv_rv_us_mxn > 0:
+                montos_ini_rv_us_usd = (pesos_rv_us * inversion_total) / tc_spot
+                val_fin_rv_us_usd = np.dot(montos_ini_rv_us_usd, factores_finales_activos[5:, :])
+                ret_rv_us_usd = (val_fin_rv_us_usd / inv_rv_us_usd) - 1.0
+                val_fin_rv_us_mxn = val_fin_rv_us_usd * (tc_spot * factor_fx)
+                ret_rv_us_mxn = (val_fin_rv_us_mxn / inv_rv_us_mxn) - 1.0
+            else:
+                val_fin_rv_us_usd = np.zeros(num_sim_tablas)
+                ret_rv_us_usd = np.zeros(num_sim_tablas)
+                val_fin_rv_us_mxn = np.zeros(num_sim_tablas)
+                ret_rv_us_mxn = np.zeros(num_sim_tablas)
+
+            # 3) Renta Fija CETES (MXN)
+            if inv_rf_mx > 0:
+                val_fin_rf_mx = inv_rf_mx * factor_total_cetes
+                ret_rf_mx = factor_total_cetes - 1.0
+            else:
+                val_fin_rf_mx = np.zeros(num_sim_tablas)
+                ret_rf_mx = np.zeros(num_sim_tablas)
+
+            # 4) Renta Fija T-Bills (USD y MXN)
+            if inv_rf_us_mxn > 0:
+                val_fin_rf_us_usd = inv_rf_us_usd * factor_total_tbills
+                ret_rf_us_usd = factor_total_tbills - 1.0
+                val_fin_rf_us_mxn = val_fin_rf_us_usd * (tc_spot * factor_fx)
+                ret_rf_us_mxn = (val_fin_rf_us_mxn / inv_rf_us_mxn) - 1.0
+            else:
+                val_fin_rf_us_usd = np.zeros(num_sim_tablas)
+                ret_rf_us_usd = np.zeros(num_sim_tablas)
+                val_fin_rf_us_mxn = np.zeros(num_sim_tablas)
+                ret_rf_us_mxn = np.zeros(num_sim_tablas)
+
+            # 5) Efecto Cambiario y Diferencia Cambiaria Neta
+            inv_total_us_mxn = inv_rv_us_mxn + inv_rf_us_mxn
+            val_fin_us_sin_fx_mxn = (val_fin_rv_us_usd + val_fin_rf_us_usd) * tc_spot
+            val_fin_us_con_fx_mxn = val_fin_rv_us_mxn + val_fin_rf_us_mxn
+            dif_cambiaria_mxn = val_fin_us_con_fx_mxn - val_fin_us_sin_fx_mxn
+
+            if inv_total_us_mxn > 0:
+                ret_fx = factor_fx - 1.0
+            else:
+                ret_fx = np.zeros(num_sim_tablas)
+
+            # 6) Portafolio Global Final (MXN)
+            val_fin_global = val_fin_rv_mx + val_fin_rv_us_mxn + val_fin_rf_mx + val_fin_rf_us_mxn
+            ret_global = (val_fin_global / inversion_total) - 1.0
+
+            # Función auxiliar para construir filas de porcentajes
+            def fila_porcentaje(ret_vec, val_vec, inv_ini):
+                if inv_ini <= 0 and np.all(ret_vec == 0):
+                    return {
+                        'Rendimiento': '0.00%', 'Riesgo': '0.00%',
+                        '5.0% CUTOFF': '$0.00', '5.0% VAR': '$0.00',
+                        'Q1': '0.00%', 'Q2': '0.00%', 'Q3': '0.00%',
+                        'Máximo': '0.00%', 'Mínimo': '0.00%'
+                    }
+                cutoff_val = np.percentile(val_vec, 5)
+                var_mon = max(0.0, inv_ini - cutoff_val) if inv_ini > 0 else 0.0
+                return {
+                    'Rendimiento': f"{np.mean(ret_vec) * 100:.2f}%",
+                    'Riesgo': f"{np.std(ret_vec) * 100:.2f}%",
+                    '5.0% CUTOFF': f"${cutoff_val:,.2f}",
+                    '5.0% VAR': f"${var_mon:,.2f}",
+                    'Q1': f"{np.percentile(ret_vec, 25) * 100:.2f}%",
+                    'Q2': f"{np.percentile(ret_vec, 50) * 100:.2f}%",
+                    'Q3': f"{np.percentile(ret_vec, 75) * 100:.2f}%",
+                    'Máximo': f"{np.max(ret_vec) * 100:.2f}%",
+                    'Mínimo': f"{np.min(ret_vec) * 100:.2f}%"
+                }
+
+            # --------------------------------------------------------------------------
+            # TABLA 2: Resultados Finales en Porcentajes
+            # --------------------------------------------------------------------------
+            filas_pct = {
+                'Portafolio Global Final (MXN)': fila_porcentaje(ret_global, val_fin_global, inversion_total),
+                'Portafolio Renta Variable México (MXN)': fila_porcentaje(ret_rv_mx, val_fin_rv_mx, inv_rv_mx),
+                'Portafolio Renta Variable EE. UU. (MXN)': fila_porcentaje(ret_rv_us_mxn, val_fin_rv_us_mxn, inv_rv_us_mxn),
+                'Portafolio Renta Fija CETES (MXN)': fila_porcentaje(ret_rf_mx, val_fin_rf_mx, inv_rf_mx),
+                'Portafolio Renta Fija T-Bills (MXN)': fila_porcentaje(ret_rf_us_mxn, val_fin_rf_us_mxn, inv_rf_us_mxn),
+                'Efecto Rendimiento Cambiario': fila_porcentaje(ret_fx, np.zeros(num_sim_tablas), 0.0)
+            }
+            df_res_pct = pd.DataFrame.from_dict(filas_pct, orient='index')
+            tablas_resultados_porcentajes[periodo_nombre] = df_res_pct
+
+            # Función auxiliar para construir filas nominales
+            def fila_nominal(val_vec, inv_ini, es_diferencia=False):
+                if inv_ini <= 0 and np.all(val_vec == 0):
+                    return {
+                        'Inversión Inicial': '$0.00', 'Valor esperado': '$0.00', 'Riesgo': '$0.00',
+                        '5.0% CUTOFF': '$0.00', '5.0% VAR': '$0.00',
+                        'Q1': '$0.00', 'Q2': '$0.00', 'Q3': '$0.00',
+                        'Máximo': '$0.00', 'Mínimo': '$0.00'
+                    }
+                cutoff_val = np.percentile(val_vec, 5)
+                var_mon = max(0.0, inv_ini - cutoff_val) if not es_diferencia else abs(min(0.0, cutoff_val))
+                return {
+                    'Inversión Inicial': f"${inv_ini:,.2f}",
+                    'Valor esperado': f"${np.mean(val_vec):,.2f}",
+                    'Riesgo': f"${np.std(val_vec):,.2f}",
+                    '5.0% CUTOFF': f"${cutoff_val:,.2f}",
+                    '5.0% VAR': f"${var_mon:,.2f}",
+                    'Q1': f"${np.percentile(val_vec, 25):,.2f}",
+                    'Q2': f"${np.percentile(val_vec, 50):,.2f}",
+                    'Q3': f"${np.percentile(val_vec, 75):,.2f}",
+                    'Máximo': f"${np.max(val_vec):,.2f}",
+                    'Mínimo': f"${np.min(val_vec):,.2f}"
+                }
+
+            # --------------------------------------------------------------------------
+            # TABLA 3: Resultados Finales en Cantidades Nominales
+            # --------------------------------------------------------------------------
+            filas_nom = {
+                'Portafolio Global Final (MXN)': fila_nominal(val_fin_global, inversion_total),
+                'Portafolio Renta Variable México (MXN)': fila_nominal(val_fin_rv_mx, inv_rv_mx),
+                'Portafolio Renta Variable EE. UU. (MXN)': fila_nominal(val_fin_rv_us_mxn, inv_rv_us_mxn),
+                'Portafolio Renta Variable EE. UU. (USD)': fila_nominal(val_fin_rv_us_usd, inv_rv_us_usd),
+                'Portafolio Renta Fija CETES (MXN)': fila_nominal(val_fin_rf_mx, inv_rf_mx),
+                'Portafolio Renta Fija T-Bills (MXN)': fila_nominal(val_fin_rf_us_mxn, inv_rf_us_mxn),
+                'Portafolio Renta Fija T-Bills (USD)': fila_nominal(val_fin_rf_us_usd, inv_rf_us_usd),
+                'Diferencia Cambiaria Neta (RV USA + T-Bills en MXN)': fila_nominal(dif_cambiaria_mxn, 0.0, es_diferencia=True)
+            }
+            df_res_nom = pd.DataFrame.from_dict(filas_nom, orient='index')
+            tablas_resultados_nominales[periodo_nombre] = df_res_nom
+
+            # Mostrar las 4 tablas generadas para el periodo
+            st.markdown(f"**💰 Distribución Dinámica del Capital Total (${inversion_total:,.2f} MXN) — {periodo_nombre}**")
+            st.dataframe(df_dist_dinamica, use_container_width=True)
+
+            st.markdown(f"**📊 Resultados Finales en Porcentajes (10,000 Simulaciones Bootstrap + Stop-Loss Individual 10%) — {periodo_nombre}**")
+            st.dataframe(df_res_pct, use_container_width=True)
+
+            st.markdown(f"**💵 Resultados Finales en Cantidades Nominales (MXN, USD y Diferencia Cambiaria Neta) — {periodo_nombre}**")
+            st.dataframe(df_res_nom, use_container_width=True)
+            st.caption(
+                f"Resumen Global ({periodo_nombre}) -> "
+                f"Rendimiento Esperado: {np.mean(ret_global)*100:.2f}% | "
+                f"Volatilidad (Riesgo): {np.std(ret_global)*100:.2f}% | "
+                f"VaR (5.0%): ${max(0.0, inversion_total - np.percentile(val_fin_global, 5)):,.2f} | "
+                f"Mediana Final (Q2): ${np.percentile(val_fin_global, 50):,.2f}"
+            )
+
+            st.markdown(f"**🛡️ Ranking de Salidas por Stop-Loss (-10% Individual -> Refugio en CETES / T-Bills) — {periodo_nombre}**")
+            st.dataframe(df_ranking, use_container_width=True)
 
 
 # ==========================================
