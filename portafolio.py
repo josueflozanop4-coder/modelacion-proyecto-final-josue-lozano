@@ -321,4 +321,4 @@ def ejecutar_optimizacion_global(
 
         rend_log = np.log(datos / datos.shift(1)).dropna()
         cov_anualizada = (rend_log.cov() * 252).reindex(index=list(todos_activos), columns=list(todos_activos))
-        rend_anualizado = (rend_log.mean() * 2
+        rend_anualizado = (rend_log.mean() * 252).reindex(list(todos_activos))
